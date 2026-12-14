@@ -1,0 +1,86 @@
+name: Fork Release
+
+"on":
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: fork-release-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'meinekollegen/gvisor' && github.ref == 'refs/heads/master'
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test netstack and build release archives
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          bazel test -c opt \
+            //pkg/tcpip/network/internal/ip:ip_x_test \
+            //pkg/tcpip/network/ipv4:ipv4_test \
+            //pkg/tcpip/network/ipv6:ipv6_test \
+            //pkg/tcpip/stack/gro:gro_test
+          bazel build -c opt //debian:gvisor-release-tar-bz2 //debian:gvisor-release-tar-zstd
+          mkdir -p dist
+          for ext in bz2 zstd; do
+            cp "bazel-bin/debian/gvisor.tar.${ext}" "dist/gvisor-${ARCH}.tar.${ext}"
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gvisor-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: gvisor-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        working-directory: dist
+        run: |
+          sha256sum gvisor-{aarch64,x86_64}.tar.{bz2,zstd} >SHA256SUMS
+          sha512sum gvisor-{aarch64,x86_64}.tar.{bz2,zstd} >SHA512SUMS
+
+      - name: Publish fork release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="meinekollegen-${GITHUB_SHA}"
+          if [[ "$(gh release view "$tag" --json isDraft --jq '.isDraft' 2>/dev/null)" == false ]]; then
+            echo "Release $tag is already published."
+            exit 0
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" \
+            --title "gVisor (meinekollegen) ${GITHUB_SHA:0:12}" \
+            --notes "Fork build of commit \`${GITHUB_SHA}\`. This is not an upstream gVisor release." \
+            dist/gvisor-{aarch64,x86_64}.tar.{bz2,zstd} dist/SHA256SUMS dist/SHA512SUMS
